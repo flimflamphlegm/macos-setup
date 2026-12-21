@@ -356,8 +356,7 @@ def write(tracks, plan, artists, album_new, folder, cover=None):
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     safe = re.sub(r'[^\w\-. ]', '_', os.path.basename(folder))[:80]
     backup = os.path.join(BACKUP_DIR, f'{safe}-{stamp}.json')
-    if cover:
-        save_cover(folder, cover, os.path.join(BACKUP_DIR, f'{safe}-{stamp}'))
+    cover_saved = bool(cover) and save_cover(folder, cover, os.path.join(BACKUP_DIR, f'{safe}-{stamp}'))
     json.dump({t['path']: {k: get(t['audio'], k) for k in TAG_KEYS} for t in tracks},
               open(backup, 'w'), ensure_ascii=False, indent=1)
     old_main = tracks[0]['albumartist'] or tracks[0]['artist']
@@ -393,9 +392,9 @@ def write(tracks, plan, artists, album_new, folder, cover=None):
         if dirty:
             a.save()
             changed += 1
-    print(f'\nWrote {changed} file(s). Old tags saved to:\n  {backup}')
+    print(f'\nTags updated in {changed} file(s)' + ('; new cover saved.' if cover_saved else '.') + f' Old tags saved to:\n  {backup}')
     print('Undo with:  python3 jptag.py --restore "' + backup + '"')
-    jellyfin_refresh(folder, images_changed=bool(cover))
+    jellyfin_refresh(folder, images_changed=bool(cover_saved))
 
 
 def restore(backup):
@@ -551,13 +550,35 @@ def jellyfin_refresh(folder, images_changed=False):
             {'Recursive': 'true', 'IncludeItemTypes': 'MusicAlbum', 'Fields': 'Path'}))
         hits = [i for i in (res or {}).get('Items', []) if nfc(i.get('Path')) == nfc(folder)]
         if hits:
+            # exactly what the web UI sends for Refresh metadata -> Replace all metadata
             q = urllib.parse.urlencode({
-                'MetadataRefreshMode': 'FullRefresh', 'ReplaceAllMetadata': 'true',
-                'ImageRefreshMode': 'FullRefresh' if images_changed else 'Default',
-                'ReplaceAllImages': 'true' if images_changed else 'false'})
+                'Recursive': 'true',
+                'MetadataRefreshMode': 'FullRefresh', 'ImageRefreshMode': 'FullRefresh',
+                'ReplaceAllMetadata': 'true', 'ReplaceAllImages': 'true' if images_changed else 'false',
+                'RegenerateTrickplay': 'false'})
+            primary = lambda it: (it.get('ImageTags') or {}).get('Primary')
+            time.sleep(2)          # let the new files settle before Jellyfin looks at the folder
             for item in hits:
+                before = primary(item)
                 call('POST', f"/Items/{item['Id']}/Refresh?{q}")
-            print('Jellyfin is refreshing the album (replace all metadata). Reload the page in a few seconds.')
+                print(f"Asked Jellyfin to replace all metadata for \"{item.get('Name')}\" (id {item['Id']}).")
+                if not images_changed:
+                    continue
+                # Jellyfin works through refreshes in a queue, so the new cover can take a minute
+                print('  Waiting for Jellyfin to pick up the new cover (Ctrl-C is safe, all is saved)', end='', flush=True)
+                try:
+                    for _ in range(45):
+                        time.sleep(2)
+                        print('.', end='', flush=True)
+                        now = (call('GET', '/Items?' + urllib.parse.urlencode({'Ids': item['Id']})) or {}).get('Items') or [{}]
+                        if primary(now[0]) and primary(now[0]) != before:
+                            print(' done.')
+                            break
+                    else:
+                        print('\n  Not showing yet; Jellyfin is still working on it and it should appear shortly.')
+                except KeyboardInterrupt:
+                    print('\n  Stopped waiting; Jellyfin will still finish the refresh on its own.')
+            print('Reload the album page (Cmd+Shift+R) to see the changes.')
         else:
             call('POST', '/Library/Media/Updated', {'Updates': [{'Path': folder, 'UpdateType': 'Modified'}]})
             print('Album not found in Jellyfin by its folder; asked Jellyfin to rescan the folder instead.')
