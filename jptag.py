@@ -13,11 +13,14 @@ Usage:
 
 Reads FLAC, MP3, OGG/Opus, M4A and anything else mutagen understands.
 Looks up Japanese titles on MusicBrainz; falls back to typing them in.
-Every run saves the old tags to ~/jptag-backups first.
+Every run saves the old tags (and any replaced cover images) to ~/jptag-backups first.
+Optionally downloads a cover image into the folder as cover.jpg (asks before
+overwriting cover.jpg or folder.jpg), and asks
+Jellyfin to refresh the album afterwards (needs a Jellyfin API key, asked once).
 
-Needs: python3 -m pip install --user --break-system-packages mutagen
+Needs: python3 -m pip install --user --break-system-packages mutagen certifi
 """
-import json, os, re, sys, time, urllib.error, urllib.parse, urllib.request
+import json, os, re, shutil, ssl, subprocess, sys, time, unicodedata, urllib.error, urllib.parse, urllib.request
 from datetime import datetime
 
 try:
@@ -32,6 +35,29 @@ TITLE_SEP = ' - '
 ARTIST_JOIN = '; '          # Jellyfin splits artists on ';'
 BACKUP_DIR = os.path.expanduser('~/jptag-backups')
 UA = 'jptag/1.0 ( personal music library tagging script )'
+BROWSER_UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
+              '(KHTML, like Gecko) Chrome/120.0 Safari/537.36')
+CONFIG = os.path.expanduser('~/.jptag.json')
+
+
+def _ssl_context():
+    # Homebrew/python.org Python on older macOS often can't find root certificates,
+    # which breaks every https download. Use certifi's bundle (or the system one) instead.
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except ImportError:
+        ctx = ssl.create_default_context()
+        for pem in ('/etc/ssl/cert.pem', '/usr/local/etc/openssl@3/cert.pem', '/usr/local/etc/openssl/cert.pem'):
+            if os.path.exists(pem):
+                try:
+                    ctx.load_verify_locations(pem)
+                except Exception:
+                    pass
+        return ctx
+
+
+SSL_CTX = _ssl_context()
 JP = re.compile(r'[\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff\uff66-\uff9f]')
 MBID_KEYS = ('musicbrainz_artistid', 'musicbrainz_albumartistid')
 TAG_KEYS = ('title', 'artist', 'albumartist', 'artists', 'album') + MBID_KEYS
@@ -113,7 +139,7 @@ def mb(endpoint, **params):
         _last_call[0] = time.time()
         try:
             req = urllib.request.Request(url, headers={'User-Agent': UA, 'Accept': 'application/json'})
-            with urllib.request.urlopen(req, timeout=20) as r:
+            with urllib.request.urlopen(req, timeout=20, context=SSL_CTX) as r:
                 return json.load(r)
         except urllib.error.HTTPError as e:
             if e.code == 404:
@@ -306,8 +332,10 @@ def manual_album(tracks, folder):
 
 
 # ---------------------------------------------------------------- preview / write
-def preview(tracks, plan, artists, album_new):
+def preview(tracks, plan, artists, album_new, cover=None):
     print('\n' + '=' * 70)
+    if cover:
+        print(f"  Cover: new image ({len(cover[0]) // 1024} KB) -> cover.jpg  (asks before overwriting any existing image)\n")
     if album_new and album_new != tracks[0]['album']:
         print(f"  Album: {tracks[0]['album']}\n      -> {album_new}\n")
     else:
@@ -323,11 +351,13 @@ def preview(tracks, plan, artists, album_new):
     print('=' * 70)
 
 
-def write(tracks, plan, artists, album_new, folder):
+def write(tracks, plan, artists, album_new, folder, cover=None):
     os.makedirs(BACKUP_DIR, exist_ok=True)
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     safe = re.sub(r'[^\w\-. ]', '_', os.path.basename(folder))[:80]
     backup = os.path.join(BACKUP_DIR, f'{safe}-{stamp}.json')
+    if cover:
+        save_cover(folder, cover, os.path.join(BACKUP_DIR, f'{safe}-{stamp}'))
     json.dump({t['path']: {k: get(t['audio'], k) for k in TAG_KEYS} for t in tracks},
               open(backup, 'w'), ensure_ascii=False, indent=1)
     old_main = tracks[0]['albumartist'] or tracks[0]['artist']
@@ -365,6 +395,7 @@ def write(tracks, plan, artists, album_new, folder):
             changed += 1
     print(f'\nWrote {changed} file(s). Old tags saved to:\n  {backup}')
     print('Undo with:  python3 jptag.py --restore "' + backup + '"')
+    jellyfin_refresh(folder, images_changed=bool(cover))
 
 
 def restore(backup):
@@ -386,13 +417,170 @@ def restore(backup):
     print(f'Restored {len(data)} file(s).')
 
 
+
+# ---------------------------------------------------------------- cover image
+def image_kind(b):
+    if b[:3] == b'\xff\xd8\xff':
+        return 'jpg'
+    if b[:8] == b'\x89PNG\r\n\x1a\n':
+        return 'png'
+    if b[:4] == b'RIFF' and b[8:12] == b'WEBP':
+        return 'webp'
+    if b[:6] in (b'GIF87a', b'GIF89a'):
+        return 'gif'
+    return None
+
+
+def download_cover(url):
+    """Returns (bytes, kind) or None."""
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': BROWSER_UA, 'Accept': 'image/*,*/*'})
+        with urllib.request.urlopen(req, timeout=30, context=SSL_CTX) as r:
+            data = r.read(40 * 1024 * 1024)
+    except Exception as e:
+        print(f'  ! could not download the image: {e}')
+        return None
+    kind = image_kind(data)
+    if not kind:
+        print('  ! that URL is not an image (probably a web page). Right-click the picture,')
+        print('    choose "Copy Image Address", and use that link instead.')
+        return None
+    print(f'  Got a {kind.upper()} image, {len(data) // 1024} KB.')
+    return data, kind
+
+
+def ask_cover():
+    while True:
+        url = ask('\nCover image URL (enter = keep the current cover): ')
+        if not url:
+            return None
+        got = download_cover(url)
+        if got:
+            return got
+
+
+def save_cover(folder, cover, backup_prefix):
+    data, kind = cover
+    targets = []
+    for name in ('cover.jpg', 'folder.jpg'):
+        p = os.path.join(folder, name)
+        if os.path.exists(p):
+            if yes(f'  {name} already exists ({os.path.getsize(p) // 1024} KB). Overwrite it with the new image?'):
+                targets.append(name)
+        elif name == 'cover.jpg':
+            targets.append(name)          # new cover.jpg; folder.jpg is never created
+    if not targets:
+        print('  Cover not saved (nothing to overwrite).')
+        return False
+    tmp_jpg = os.path.join(folder, '.jptag-cover-tmp.jpg')
+    if kind == 'jpg':
+        with open(tmp_jpg, 'wb') as f:
+            f.write(data)
+    else:
+        tmp = os.path.join(folder, '.jptag-cover-tmp.' + kind)
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        try:
+            # sips ships with macOS and converts PNG/WEBP/GIF to JPEG
+            subprocess.run(['sips', '-s', 'format', 'jpeg', '-s', 'formatOptions', '92', tmp, '--out', tmp_jpg],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.CalledProcessError):
+            print(f'  ! could not convert {kind.upper()} to JPEG; cover not changed')
+            return False
+        finally:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+    for name in targets:
+        p = os.path.join(folder, name)
+        if os.path.exists(p):
+            shutil.copy2(p, f'{backup_prefix}-{name}')
+            print(f'  old {name} backed up to {backup_prefix}-{name}')
+        shutil.copyfile(tmp_jpg, p)
+        print(f'  saved {name}')
+    os.remove(tmp_jpg)
+    if 'folder.jpg' not in targets and os.path.exists(os.path.join(folder, 'folder.jpg')):
+        print('  Note: the old folder.jpg was kept; Jellyfin may keep showing it instead of cover.jpg.')
+    return True
+
+
+# ---------------------------------------------------------------- Jellyfin refresh
+def load_config():
+    try:
+        return json.load(open(CONFIG))
+    except Exception:
+        return {}
+
+
+def jellyfin_refresh(folder, images_changed=False):
+    cfg = load_config()
+    if cfg.get('skip_jellyfin'):
+        return
+    if not cfg.get('api_key'):
+        print('\nTo refresh Jellyfin automatically, create an API key in')
+        print('Jellyfin: Dashboard -> API Keys -> +  (only asked once).')
+        key = ask('Jellyfin API key (enter = skip, "never" = stop asking): ')
+        if not key:
+            return
+        if key.lower() == 'never':
+            cfg['skip_jellyfin'] = True
+        else:
+            cfg['api_key'] = key
+            cfg['url'] = ask('Jellyfin address [http://localhost:8096]: ', 'http://localhost:8096').rstrip('/')
+        with open(CONFIG, 'w') as f:
+            json.dump(cfg, f)
+        os.chmod(CONFIG, 0o600)
+        if cfg.get('skip_jellyfin'):
+            return
+    base = cfg.get('url', 'http://localhost:8096')
+
+    def call(method, path, body=None):
+        headers = {'X-Emby-Token': cfg['api_key']}
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode()
+            headers['Content-Type'] = 'application/json'
+        req = urllib.request.Request(base + path, data=data, method=method, headers=headers)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))   # local server, no proxy
+        with opener.open(req, timeout=120) as r:
+            raw = r.read()
+        return json.loads(raw) if raw.strip() else None
+
+    nfc = lambda s: unicodedata.normalize('NFC', (s or '').rstrip('/'))
+    try:
+        res = call('GET', '/Items?' + urllib.parse.urlencode(
+            {'Recursive': 'true', 'IncludeItemTypes': 'MusicAlbum', 'Fields': 'Path'}))
+        hits = [i for i in (res or {}).get('Items', []) if nfc(i.get('Path')) == nfc(folder)]
+        if hits:
+            q = urllib.parse.urlencode({
+                'MetadataRefreshMode': 'FullRefresh', 'ReplaceAllMetadata': 'true',
+                'ImageRefreshMode': 'FullRefresh' if images_changed else 'Default',
+                'ReplaceAllImages': 'true' if images_changed else 'false'})
+            for item in hits:
+                call('POST', f"/Items/{item['Id']}/Refresh?{q}")
+            print('Jellyfin is refreshing the album (replace all metadata). Reload the page in a few seconds.')
+        else:
+            call('POST', '/Library/Media/Updated', {'Updates': [{'Path': folder, 'UpdateType': 'Modified'}]})
+            print('Album not found in Jellyfin by its folder; asked Jellyfin to rescan the folder instead.')
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            print('  ! Jellyfin rejected the API key; it will be asked again next time.')
+            cfg.pop('api_key', None)
+            with open(CONFIG, 'w') as f:
+                json.dump(cfg, f)
+        else:
+            print(f'  ! Jellyfin refresh failed (HTTP {e.code}); refresh the album by hand.')
+    except Exception as e:
+        print(f'  ! could not reach Jellyfin at {base} ({e}); refresh the album by hand.')
+
+
 # ---------------------------------------------------------------- main
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == '--restore':
-        return restore(sys.argv[2])
-    if len(sys.argv) != 2 or not os.path.isdir(sys.argv[1]):
+    args = sys.argv[1:]
+    if len(args) == 2 and args[0] == '--restore':
+        return restore(args[1])
+    if len(args) != 1 or not os.path.isdir(args[0]):
         sys.exit(__doc__)
-    folder = os.path.abspath(sys.argv[1])
+    folder = os.path.abspath(args[0])
     tracks = load_album(folder)
     if not tracks:
         sys.exit('No audio files found in that folder.')
@@ -423,12 +611,15 @@ def main():
         artists = manual_artist(tracks)
     if album_new is None:
         album_new = manual_album(tracks, folder)
+    cover = ask_cover()
 
     while True:
-        preview(tracks, plan, artists, album_new)
-        c = ask('\n[y] write   [e] edit a track   [a] edit artist   [l] edit album   [n] cancel: ').lower()
+        preview(tracks, plan, artists, album_new, cover)
+        c = ask('\n[y] write   [e] edit a track   [a] edit artist   [l] edit album   [c] cover   [n] cancel: ').lower()
         if c == 'y':
-            return write(tracks, plan, artists, album_new, folder)
+            return write(tracks, plan, artists, album_new, folder, cover)
+        if c == 'c':
+            cover = ask_cover()
         if c == 'l':
             album_new = manual_album(tracks, folder)
         if c == 'n':
